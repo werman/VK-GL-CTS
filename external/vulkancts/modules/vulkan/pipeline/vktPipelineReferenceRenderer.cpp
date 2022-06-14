@@ -260,6 +260,11 @@ void ReferenceRenderer::colorClear(const tcu::Vec4& color)
 	tcu::clear(m_resolveColorBuffer.getAccess(), color);
 }
 
+void ReferenceRenderer::depthClear(const float depth)
+{
+	tcu::clearDepth(m_depthStencilBuffer, depth);
+}
+
 void ReferenceRenderer::draw (const rr::RenderState&			renderState,
 							  const rr::PrimitiveType			primitive,
 							  const std::vector<Vertex4RGBA>&	vertexBuffer)
@@ -375,6 +380,11 @@ tcu::PixelBufferAccess ReferenceRenderer::getDepthStencilAccess (void)
 	rr::resolveMultisampleColorBuffer(m_resolveDepthStencilBuffer.getAccess(), multiSampleAccess);
 
 	return m_resolveDepthStencilBuffer.getAccess();
+}
+
+tcu::PixelBufferAccess ReferenceRenderer::getRawDepthStencilAccess (void)
+{
+	return m_depthStencilBuffer.getAccess();
 }
 
 const rr::ViewportState ReferenceRenderer::getViewportState (void) const

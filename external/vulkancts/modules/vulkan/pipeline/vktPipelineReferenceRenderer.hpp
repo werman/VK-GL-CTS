@@ -333,6 +333,7 @@ public:
 	virtual						~ReferenceRenderer		(void);
 
 	void						colorClear				(const tcu::Vec4& color);
+	void						depthClear				(const float depth);
 
 	void						draw					(const rr::RenderState&				renderState,
 														 const rr::PrimitiveType			primitive,
@@ -348,6 +349,7 @@ public:
 
 	tcu::PixelBufferAccess		getAccess				(void);
 	tcu::PixelBufferAccess		getDepthStencilAccess	(void);
+	tcu::PixelBufferAccess		getRawDepthStencilAccess	(void);
 	const rr::ViewportState		getViewportState		(void) const;
 
 private:

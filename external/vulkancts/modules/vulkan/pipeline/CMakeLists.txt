@@ -94,6 +94,8 @@ set(DEQP_VK_VKSC_PIPELINE_SRCS
 	vktPipelineMakeUtil.hpp
 	#vktPipelineCreationFeedbackTests.cpp
 	#vktPipelineCreationFeedbackTests.hpp
+	vktPipelineDepthLRZTests.cpp
+	vktPipelineDepthLRZTests.hpp
 	vktPipelineDepthRangeUnrestrictedTests.cpp
 	vktPipelineDepthRangeUnrestrictedTests.hpp
 	#vktPipelineExecutablePropertiesTests.cpp

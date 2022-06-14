@@ -27,6 +27,7 @@
 #include "vktPipelineStencilTests.hpp"
 #include "vktPipelineBlendTests.hpp"
 #include "vktPipelineDepthTests.hpp"
+#include "vktPipelineDepthLRZTests.hpp"
 #include "vktPipelineDescriptorLimitsTests.hpp"
 #include "vktPipelineDynamicOffsetTests.hpp"
 #include "vktPipelineEarlyDestroyTests.hpp"
@@ -86,6 +87,7 @@ void createChildren (tcu::TestCaseGroup* group, PipelineConstructionType pipelin
 	group->addChild(createStencilTests					(testCtx, pipelineConstructionType));
 	group->addChild(createBlendTests					(testCtx, pipelineConstructionType));
 	group->addChild(createDepthTests					(testCtx, pipelineConstructionType));
+	group->addChild(createDepthLRZTests					(testCtx, pipelineConstructionType));
 	group->addChild(createDescriptorLimitsTests			(testCtx, pipelineConstructionType));
 	group->addChild(createDynamicOffsetTests			(testCtx, pipelineConstructionType));
 #ifndef CTS_USES_VULKANSC
