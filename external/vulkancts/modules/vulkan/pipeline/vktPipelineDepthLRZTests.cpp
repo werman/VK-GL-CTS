@@ -500,10 +500,11 @@ class DrawCallDepth
 {
 public:
 
-	DrawCallDepth(VkCompareOp depthOp, bool depthWrite, float depthValue)
+	DrawCallDepth(VkCompareOp depthOp, bool depthWrite, float depthValue, bool glFragDepth = false)
 		: depthOp(depthOp)
 		, depthWrite(depthWrite)
 		, depthValue(depthValue)
+		, glFragDepth(glFragDepth)
 		{}
 
 	void recordCommands(vkt::Context& context, DepthContext& depthCtx, vk::VkCommandBuffer cmdBuffer)
@@ -571,7 +572,10 @@ public:
 		for (int quadNdx = 0; quadNdx < 1; quadNdx++)
 			for (int vertexNdx = 0; vertexNdx < 6; vertexNdx++)
 			{
-				m_vertices[quadNdx * 6 + vertexNdx].position.z() = depthValue;
+				if (!glFragDepth)
+					m_vertices[quadNdx * 6 + vertexNdx].position.z() = depthValue;
+				else
+					m_vertices[quadNdx * 6 + vertexNdx].color.x() = depthValue;
 			}
 
 		// Load vertices into vertex buffer
@@ -591,6 +595,13 @@ public:
 	{
 		state.fragOps.depthMask = depthWrite;
 		state.fragOps.depthFunc = mapVkCompareOp(depthOp);
+
+		for (int quadNdx = 0; quadNdx < 1; quadNdx++) {
+			for (int vertexNdx = 0; vertexNdx < 6; vertexNdx++) {
+				m_vertices[quadNdx * 6 + vertexNdx].position.z() = depthValue;
+			}
+		}
+
 		refRenderer->draw(state,
 						rr::PRIMITIVETYPE_TRIANGLES,
 						std::vector<Vertex4RGBA>(m_vertices.begin(), m_vertices.begin() + 6));
@@ -599,6 +610,7 @@ public:
 	VkCompareOp depthOp;
 	bool depthWrite;
 	float depthValue;
+	bool glFragDepth;
 
 private:
 	std::vector<Vertex4RGBA>			m_vertices;
@@ -966,6 +978,7 @@ public:
 
 		auto vertexShaderModule		= createShaderModule(vk, vkDevice, context.getBinaryCollection().get("color_vert"), 0);
 		auto fragmentShaderModule	= createShaderModule(vk, vkDevice, context.getBinaryCollection().get("color_frag"), 0);
+		auto fragmentShaderGlFragDepthModule	= createShaderModule(vk, vkDevice, context.getBinaryCollection().get("color_frag_explicit_depth"), 0);
 
 		const VkPipelineLayoutCreateInfo pipelineLayoutParams =
 		{
@@ -1002,6 +1015,28 @@ public:
 									.buildPipeline();
 
 
+		m_graphicsPipelineGlFragDepth = std::make_shared<GraphicsPipelineWrapper>(vk, vkDevice, PIPELINE_CONSTRUCTION_TYPE_MONOLITHIC);
+		m_graphicsPipelineGlFragDepth->setDefaultMultisampleState()
+									.setDefaultColorBlendState()
+									.setDynamicState(&dynamicStateCreateInfo)
+									.setupVertexInputStete(&vertexInputStateParams)
+									.setupPreRasterizationShaderState(viewports,
+																scissors,
+																*pipelineLayout,
+																*m_renderPass,
+																0u,
+																*vertexShaderModule,
+																&rasterizationStateParams)
+									.setupFragmentShaderState(*pipelineLayout,
+																*m_renderPass,
+																0u,
+																*fragmentShaderGlFragDepthModule,
+																&depthStencilStateParams)
+									.setupFragmentOutputState(*m_renderPass)
+									.setMonolithicPipelineLayout(*pipelineLayout)
+									.buildPipeline();
+
+
 
 		beginRenderPass(vk, cmdBuffer, *m_renderPass, *m_framebuffer, makeRect2D(0, 0, depthCtx.m_renderSize.x(), depthCtx.m_renderSize.y()), (deUint32)attachmentClearValues.size(), attachmentClearValues.data(), subpasses[0].contents);
 
@@ -1022,10 +1057,13 @@ public:
 				currentCmdBuf = secondaryCmdBuf.disown();
 			}
 
-			vk.cmdBindPipeline(currentCmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipeline->getPipeline());
-
 			for (auto& drawCall : subpass.drawCalls)
 			{
+				if (drawCall->glFragDepth)
+					vk.cmdBindPipeline(currentCmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipelineGlFragDepth->getPipeline());
+				else
+					vk.cmdBindPipeline(currentCmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipeline->getPipeline());
+
 				drawCall->recordCommands(context, depthCtx, currentCmdBuf);
 			}
 
@@ -1080,6 +1118,7 @@ private:
 	std::vector<Move<vk::VkImageView>>	m_attachmentViews;
 	std::vector<Move<VkCommandBuffer>>	m_cmdBufs;
 	std::shared_ptr<GraphicsPipelineWrapper> m_graphicsPipeline;
+	std::shared_ptr<GraphicsPipelineWrapper> m_graphicsPipelineGlFragDepth;
 };
 
 class DepthTest : public vkt::TestCase
@@ -1190,6 +1229,14 @@ void DepthTest::initPrograms (SourceCollections& programCollection) const
 			"void main (void)\n"
 			"{\n"
 			"	//fragColor = vtxColor;\n"
+			"}\n");
+
+		programCollection.glslSources.add("color_frag_explicit_depth") << glu::FragmentSource(
+			"#version 310 es\n"
+			"layout(location = 0) in highp vec4 vtxColor;\n"
+			"void main (void)\n"
+			"{\n"
+			"	gl_FragDepth = vtxColor.r;\n"
 			"}\n");
 	}
 	else
@@ -1729,10 +1776,12 @@ tcu::TestCaseGroup* createDepthLRZTests (tcu::TestContext& testCtx, PipelineCons
 					{
 						auto compareOp = random.choose<VkCompareOp>(directionsPool.begin(), directionsPool.end());
 						auto depth = random.choose<float>(depthForDraws.begin(), depthForDraws.end());
+						bool glFragDepth = random.getBool();
 						drawCalls.push_back(std::make_shared<DrawCallDepth>(
 							compareOp,
 							true,
-							depth)
+							depth,
+							glFragDepth)
 						);
 					}
 
