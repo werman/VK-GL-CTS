@@ -39,7 +39,7 @@ public:
 
     bool isValid(void);
 
-    void startFrame(vk::VkInstance);
+    void startFrame(vk::VkInstance, const std::string& casePath);
     void endFrame(vk::VkInstance);
 
 private:

@@ -115,12 +115,33 @@ static android_LogPriority getLogPriority(MessageType type)
     }
 }
 
+static FILE* getOutFile(MessageType type)
+{
+    if (type == MESSAGETYPE_ERROR || type == MESSAGETYPE_NONFATAL_ERROR)
+        return stderr;
+    else
+        return stdout;
+}
+
 void printRaw(MessageType type, const char *message)
 {
     if (writeRedirect && !writeRedirect(type, message))
         return;
 
     __android_log_write(getLogPriority(type), "dEQP", message);
+
+    FILE* out = getOutFile(type);
+
+    if (type == MESSAGETYPE_ERROR)
+        fprintf(out, "FATAL ERROR: ");
+
+    fputs(message, out);
+
+    if (type == MESSAGETYPE_ERROR)
+    {
+        putc('\n', out);
+        fflush(out);
+    }
 }
 
 void printFmt(MessageType type, const char *format, va_list args)
@@ -129,6 +150,19 @@ void printFmt(MessageType type, const char *format, va_list args)
         return;
 
     __android_log_vprint(getLogPriority(type), "dEQP", format, args);
+
+    FILE* out = getOutFile(type);
+
+    if (type == MESSAGETYPE_ERROR)
+        fprintf(out, "FATAL ERROR: ");
+
+    vfprintf(out, format, args);
+
+    if (type == MESSAGETYPE_ERROR)
+    {
+        putc('\n', out);
+        fflush(out);
+    }
 }
 
 #else

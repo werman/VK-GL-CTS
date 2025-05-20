@@ -561,7 +561,7 @@ void TestCaseExecutor::init(tcu::TestCase *testCase, const std::string &casePath
     }
 
     if (m_renderDoc)
-        m_renderDoc->startFrame(m_context->getInstance());
+        m_renderDoc->startFrame(m_context->getInstance(), casePath);
 
     DE_ASSERT(nullptr == m_testInstance);
 

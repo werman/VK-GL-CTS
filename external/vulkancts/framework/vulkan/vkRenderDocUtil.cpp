@@ -41,6 +41,12 @@
 #define RENDERDOC_LIBRARY_NAME "librenderdoc.so"
 #endif
 
+#define LIBWRAP_LIBRARY_NAME "libwrap.so"
+#define LIBWRAPFAKE_LIBRARY_NAME "libwrapfake.so"
+
+typedef void (*LibwrapStartFunc)(const char *name, const char *fmt, ...);
+typedef void (*LibwrapEndFunc)();
+
 namespace vk
 {
 
@@ -55,6 +61,10 @@ struct RenderDocPrivate
     ::RENDERDOC_API_1_1_2 *m_api;
     bool m_valid;
 #endif
+
+    de::MovePtr<de::DynamicLibrary>      m_libraryWrap;
+    LibwrapStartFunc                    m_libwrapStart;
+    LibwrapEndFunc                      m_libwrapEnd;
 };
 
 RenderDocUtil::RenderDocUtil(void) : m_priv(new RenderDocPrivate)
@@ -86,6 +96,22 @@ RenderDocUtil::RenderDocUtil(void) : m_priv(new RenderDocPrivate)
         }
     }
 #endif
+
+    try
+    {
+        const char* libraries[] = {LIBWRAP_LIBRARY_NAME, LIBWRAPFAKE_LIBRARY_NAME};
+        m_priv->m_libraryWrap = de::MovePtr<de::DynamicLibrary>(new de::DynamicLibrary(libraries));
+    }
+    catch (const std::runtime_error& e)
+    {
+        tcu::print("Library %s not loaded: %s.", e.what(), LIBWRAP_LIBRARY_NAME);
+    }
+
+    if (m_priv->m_libraryWrap)
+    {
+        m_priv->m_libwrapStart = (LibwrapStartFunc)m_priv->m_libraryWrap->getFunction("cts_test_start");
+        m_priv->m_libwrapEnd = (LibwrapEndFunc)m_priv->m_libraryWrap->getFunction("cts_test_end");
+    }
 }
 
 RenderDocUtil::~RenderDocUtil(void)
@@ -105,8 +131,13 @@ bool RenderDocUtil::isValid(void)
 #endif
 }
 
-void RenderDocUtil::startFrame(vk::VkInstance instance)
+void RenderDocUtil::startFrame(vk::VkInstance instance, const std::string& casePath)
 {
+    if (m_priv->m_libraryWrap)
+    {
+        m_priv->m_libwrapStart(casePath.c_str(), "");
+    }
+
     if (!isValid())
         return;
 #if defined(DEQP_HAVE_RENDERDOC_HEADER)
@@ -118,6 +149,11 @@ void RenderDocUtil::startFrame(vk::VkInstance instance)
 
 void RenderDocUtil::endFrame(vk::VkInstance instance)
 {
+    if (m_priv->m_libraryWrap)
+    {
+        m_priv->m_libwrapEnd();
+    }
+
     if (!isValid())
         return;
 #if defined(DEQP_HAVE_RENDERDOC_HEADER)

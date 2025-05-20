@@ -2230,7 +2230,7 @@ tcu::TestStatus test(Context &context, const CaseDef caseDef)
     const float epsilon = 0.001f;
     for (int32_t i = 1; i < w * h; i++)
     {
-        if (std::fabs(data[0] - data[i]) > epsilon)
+        if (fabs(data[0] - data[i]) > epsilon)
             return tcu::TestStatus::fail(std::to_string(i));
     }
 

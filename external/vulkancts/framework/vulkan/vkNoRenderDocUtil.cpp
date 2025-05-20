@@ -44,7 +44,7 @@ bool RenderDocUtil::isValid(void)
     return false;
 }
 
-void RenderDocUtil::startFrame(vk::VkInstance instance)
+void RenderDocUtil::startFrame(vk::VkInstance instance, const std::string& casePath)
 {
     DE_UNREF(instance);
 }
