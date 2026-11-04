@@ -1,0 +1,54 @@
+#!amber
+
+# Copyright 2026 The Khronos Group Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# texelFetch of the 2-bit alpha of A2B10G10R10_UNORM_PACK32 must return
+# c / 3 (fundamentals-fixedfpconv) encoded as binary32, so that
+# floor(a * 3) == c, as shaders decoding a 2-bit ID from alpha expect.
+
+SHADER compute fetch GLSL
+#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0) uniform highp sampler2D tex;
+layout(set = 0, binding = 1, std430) buffer Alpha { float alpha[4]; };
+layout(set = 0, binding = 2, std430) buffer Code { int code[4]; };
+void main() {
+  int i = int(gl_LocalInvocationID.x);
+  float a = texelFetch(tex, ivec2(i, 0), 0).a;
+  alpha[i] = a;
+  code[i] = int(floor(a * 3.0));
+}
+END
+
+# Alpha code c in bits 30..31, RGB zero.
+IMAGE tex FORMAT A2B10G10R10_UNORM_PACK32 DIM_2D WIDTH 4 HEIGHT 1 DATA
+0x00000000 0x40000000 0x80000000 0xC0000000
+END
+SAMPLER smp MIN_FILTER nearest MAG_FILTER nearest
+BUFFER alpha DATA_TYPE float SIZE 4 FILL -1.0
+BUFFER code DATA_TYPE int32 SIZE 4 FILL -1
+
+PIPELINE compute pipeline
+  ATTACH fetch
+  BIND BUFFER tex AS combined_image_sampler SAMPLER smp DESCRIPTOR_SET 0 BINDING 0
+  BIND BUFFER alpha AS storage DESCRIPTOR_SET 0 BINDING 1
+  BIND BUFFER code AS storage DESCRIPTOR_SET 0 BINDING 2
+END
+
+RUN pipeline 1 1 1
+
+# 1/3 and 2/3 within 2 binary32 ULPs; A8XX returns 0.333252 / 0.666504.
+EXPECT alpha IDX 0 TOLERANCE 0.0000001 EQ 0.0 0.33333334 0.66666669 1.0
+EXPECT code IDX 0 EQ 0 1 2 3

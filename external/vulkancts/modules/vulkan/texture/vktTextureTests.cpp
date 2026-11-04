@@ -37,6 +37,7 @@
 #include "vktTextureTexelBufferTests.hpp"
 #include "vktTextureMultisampleTests.hpp"
 #include "vktTextureTexelOffsetTests.hpp"
+#include "vktAmberTestCase.hpp"
 
 namespace vkt
 {
@@ -44,6 +45,14 @@ namespace texture
 {
 namespace
 {
+
+#ifndef CTS_USES_VULKANSC
+void populateUnormTests(tcu::TestCaseGroup *group)
+{
+    group->addChild(cts_amber::createAmberTestCase(group->getTestContext(), "a2b10g10r10_alpha", "texture/unorm",
+                                                   "a2b10g10r10_alpha.amber"));
+}
+#endif // CTS_USES_VULKANSC
 
 void createTextureTests(tcu::TestCaseGroup *textureTests)
 {
@@ -63,6 +72,7 @@ void createTextureTests(tcu::TestCaseGroup *textureTests)
     textureTests->addChild(createTextureTexelBufferTests(testCtx));
     textureTests->addChild(createTextureMultisampleTests(testCtx));
     textureTests->addChild(createTextureTexelOffsetTests(testCtx));
+    textureTests->addChild(createTestGroup(testCtx, "unorm", populateUnormTests));
 #endif // CTS_USES_VULKANSC
 }
 
