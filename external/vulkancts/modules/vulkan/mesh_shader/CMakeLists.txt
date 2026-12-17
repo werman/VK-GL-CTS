@@ -13,6 +13,8 @@ set(DEQP_VK_MESH_SHADER_SRCS
 	vktMeshShaderSmokeTests.hpp
 	vktMeshShaderSmokeTestsEXT.cpp
 	vktMeshShaderSmokeTestsEXT.hpp
+	vktMeshShaderRegressionTestsEXT.cpp
+	vktMeshShaderRegressionTestsEXT.hpp
 	vktMeshShaderApiTests.cpp
 	vktMeshShaderApiTests.hpp
 	vktMeshShaderApiTestsEXT.cpp

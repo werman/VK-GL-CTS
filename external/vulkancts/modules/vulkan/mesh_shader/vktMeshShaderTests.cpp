@@ -25,6 +25,7 @@
 #include "vktMeshShaderTests.hpp"
 #include "vktMeshShaderSmokeTests.hpp"
 #include "vktMeshShaderSmokeTestsEXT.hpp"
+#include "vktMeshShaderRegressionTestsEXT.hpp"
 #include "vktMeshShaderSyncTests.hpp"
 #include "vktMeshShaderSyncTestsEXT.hpp"
 #include "vktMeshShaderApiTests.hpp"
@@ -75,6 +76,7 @@ tcu::TestCaseGroup *createTests(tcu::TestContext &testCtx_, const std::string &n
                                               {
                                                   auto &testCtx = extGroup->getTestContext();
                                                   extGroup->addChild(createMeshShaderSmokeTestsEXT(testCtx));
+                                                  extGroup->addChild(createMeshShaderRegressionTestsEXT(testCtx));
                                                   extGroup->addChild(createMeshShaderApiTestsEXT(testCtx));
                                                   extGroup->addChild(createMeshShaderSyncTestsEXT(testCtx));
                                                   extGroup->addChild(createMeshShaderBuiltinTestsEXT(testCtx));
