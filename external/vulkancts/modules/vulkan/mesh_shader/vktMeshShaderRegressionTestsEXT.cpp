@@ -261,7 +261,8 @@ Move<VkPipeline> makePipeline(const DeviceInterface &vkd, VkDevice device, VkPip
                               const VkPipelineRasterizationStateCreateInfo *raster    = nullptr,
                               const VkPipelineMultisampleStateCreateInfo *multisample = nullptr,
                               const VkPipelineDepthStencilStateCreateInfo *depth      = nullptr,
-                              VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+                              VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                              const VkPipelineFragmentShadingRateStateCreateInfoKHR *rate = nullptr)
 {
     std::vector<VkPipelineShaderStageCreateInfo> infos;
     for (const auto &stage : stages)
@@ -275,9 +276,11 @@ Move<VkPipeline> makePipeline(const DeviceInterface &vkd, VkDevice device, VkPip
     const VkPipelineVertexInputStateCreateInfo vertexInput = initVulkanStructure();
     VkPipelineInputAssemblyStateCreateInfo inputAssembly   = initVulkanStructure();
     inputAssembly.topology                                 = topology;
+    auto rendering                                         = *target.renderingCreateInfo();
+    if (rate)
+        rendering.pNext = rate;
     return makeGraphicsPipeline(vkd, device, VK_NULL_HANDLE, layout, 0u, infos, VK_NULL_HANDLE, viewports, scissors, 0u,
-                                raster, multisample, depth, nullptr, nullptr, target.renderingCreateInfo(),
-                                &vertexInput, &inputAssembly);
+                                raster, multisample, depth, nullptr, nullptr, &rendering, &vertexInput, &inputAssembly);
 }
 
 de::MovePtr<BufferWithMemory> makeHostBuffer(const ContextCommonData &ctx, VkDeviceSize size, VkBufferUsageFlags usage)
@@ -1355,6 +1358,579 @@ tcu::TestStatus runLibrary(Context &context, LibraryMode mode)
                    tcu::TestStatus::pass("Pass");
 }
 
+// Each primitive covers one viewport. Record its ID and coverage in the
+// fragment shader so overlapping primitives cannot hide one another.
+enum class EdgeKind
+{
+    VISIBILITY,
+    COUNTS,
+    VIEWS,
+    RATE,
+    TASK
+};
+struct EdgeCase
+{
+    const char *name;
+    EdgeKind kind;
+    uint32_t mode;
+    uint32_t primitives;
+    uint32_t localSize;
+    uint32_t mask = 0u;
+
+    bool task() const
+    {
+        return kind == EdgeKind::TASK || (kind == EdgeKind::VIEWS && mode == 5u);
+    }
+    bool rate() const
+    {
+        return kind == EdgeKind::RATE;
+    }
+    bool viewport() const
+    {
+        return rate() || mask != 0u;
+    }
+    uint32_t groups() const
+    {
+        return kind == EdgeKind::TASK ? 105u : (rate() ? 4u : 257u);
+    }
+    uint32_t slots() const
+    {
+        return kind == EdgeKind::TASK ? 30u : primitives;
+    }
+};
+
+const EdgeCase edgeCases[] = {
+    {"cull_primitive_31", EdgeKind::VISIBILITY, 0, 31, 1},
+    {"cull_primitive_33", EdgeKind::VISIBILITY, 1, 33, 32},
+    {"cull_primitive_63", EdgeKind::VISIBILITY, 2, 63, 64},
+    {"cull_primitive_65", EdgeKind::VISIBILITY, 3, 65, 128},
+    {"cull_primitive_127", EdgeKind::VISIBILITY, 0, 127, 32},
+    {"cull_primitive_129", EdgeKind::VISIBILITY, 1, 129, 128},
+    {"cull_primitive_255", EdgeKind::VISIBILITY, 2, 255, 64},
+    {"cull_primitive_256", EdgeKind::VISIBILITY, 3, 256, 128},
+    {"dynamic_output_counts", EdgeKind::COUNTS, 0, 128, 32},
+    {"dynamic_output_empty_alternating", EdgeKind::COUNTS, 1, 128, 32},
+    {"dynamic_output_shrink", EdgeKind::COUNTS, 2, 128, 64},
+    {"dynamic_output_grow", EdgeKind::COUNTS, 3, 128, 64},
+    {"dynamic_output_vertices_only", EdgeKind::COUNTS, 4, 128, 32},
+    {"dynamic_output_independent_counts", EdgeKind::COUNTS, 5, 128, 32},
+    {"multiview_sparse_02", EdgeKind::VIEWS, 0, 33, 32, 5},
+    {"multiview_sparse_13", EdgeKind::VIEWS, 1, 33, 32, 10},
+    {"multiview_high_only", EdgeKind::VIEWS, 2, 33, 32, 8},
+    {"multiview_sparse_cull", EdgeKind::VIEWS, 3, 65, 64, 9},
+    {"multiview_sparse_viewport_cull", EdgeKind::VIEWS, 4, 65, 64, 11},
+    {"multiview_sparse_task", EdgeKind::VIEWS, 5, 33, 32, 5},
+    {"viewport_shading_rate_nonzero", EdgeKind::RATE, 0, 64, 64},
+    {"viewport_shading_rate_different_invocations", EdgeKind::RATE, 1, 127, 64},
+    {"viewport_shading_rate_reverse_order", EdgeKind::RATE, 2, 31, 32},
+    {"viewport_shading_rate_dynamic_index", EdgeKind::RATE, 3, 33, 32},
+    {"viewport_shading_rate_partial_workgroup", EdgeKind::RATE, 4, 17, 128},
+    {"viewport_shading_rate_user_shared_memory", EdgeKind::RATE, 5, 65, 32},
+    {"task_dispatch_3d", EdgeKind::TASK, 0, 1, 32},
+    {"task_emit_3d", EdgeKind::TASK, 1, 1, 32},
+    {"task_emit_variable_3d", EdgeKind::TASK, 2, 1, 32},
+    {"task_emit_zero_interleaved", EdgeKind::TASK, 3, 1, 32},
+    {"task_emit_zero_last", EdgeKind::TASK, 4, 1, 32},
+    {"task_payload_dynamic_index", EdgeKind::TASK, 5, 1, 32},
+    {"task_payload_atomic", EdgeKind::TASK, 6, 1, 32},
+    {"task_payload_unaligned_stride", EdgeKind::TASK, 7, 1, 32},
+};
+
+void checkEdge(Context &context, EdgeCase p)
+{
+    checkTaskMeshShaderSupportEXT(context, p.task(), true);
+    requireDynamicRendering(context);
+    requireFragmentStores(context);
+    const auto &limits = context.getMeshShaderPropertiesEXT();
+    if (limits.maxMeshOutputPrimitives < p.primitives || limits.maxMeshWorkGroupSize[0] < p.localSize ||
+        limits.maxMeshWorkGroupInvocations < p.localSize || limits.maxMeshWorkGroupCount[0] < p.groups() ||
+        limits.maxMeshWorkGroupTotalCount < p.groups())
+        TCU_THROW(NotSupportedError, "Insufficient mesh limits");
+    if (p.mask)
+        checkMultiviewViewport(context, false);
+    if (p.rate())
+    {
+        context.requireDeviceFunctionality("VK_KHR_fragment_shading_rate");
+        const auto &features = context.getFragmentShadingRateFeatures();
+        if (!features.primitiveFragmentShadingRate || !features.pipelineFragmentShadingRate ||
+            !context.getMeshShaderFeaturesEXT().primitiveFragmentShadingRateMeshShader ||
+            !context.getFragmentShadingRateProperties().primitiveFragmentShadingRateWithMultipleViewports ||
+            !context.getDeviceFeatures().multiViewport || context.getDeviceProperties().limits.maxViewports < 4u)
+            TCU_THROW(NotSupportedError, "Primitive fragment shading rate with multiple viewports required");
+        const auto &vki     = context.getInstanceInterface();
+        const auto physical = context.getPhysicalDevice();
+        uint32_t count      = 0;
+        VK_CHECK(vki.getPhysicalDeviceFragmentShadingRatesKHR(physical, &count, nullptr));
+        std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(
+            count, {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, nullptr, 0u, {1, 1}});
+        VK_CHECK(vki.getPhysicalDeviceFragmentShadingRatesKHR(physical, &count, rates.data()));
+        for (const auto &rate : rates)
+            if (rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 &&
+                (rate.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+                return;
+        TCU_THROW(NotSupportedError, "2x2 fragments not supported");
+    }
+}
+
+uint32_t countForGroup(uint32_t mode, uint32_t group)
+{
+    static const uint32_t edges[] = {0, 1, 2, 31, 32, 33, 63, 64, 65};
+    static const uint32_t sizes[] = {0, 1, 64, 128};
+    switch (mode)
+    {
+    case 0:
+        return edges[group % 9];
+    case 1:
+        return (group % 2 == 0 ? 128u : 0u);
+    case 2:
+        return sizes[3 - group % 4];
+    case 3:
+        return sizes[group % 4];
+    case 4:
+        return (group % 2 == 0 ? 0u : 1u);
+    default:
+        return 1u + group % 128u;
+    }
+}
+
+void initEdge(SourceCollections &dst, EdgeCase p)
+{
+    const auto options      = getMinMeshEXTBuildOptions(dst.usedVulkanVersion);
+    const bool taskGrid     = p.kind == EdgeKind::TASK;
+    const bool cull         = p.kind == EdgeKind::VISIBILITY || (p.mask && p.mode >= 3);
+    const bool counts       = p.kind == EdgeKind::COUNTS;
+    const uint32_t maxVerts = counts && p.mode == 5 ? 6u : 3u;
+    std::ostringstream ms, fs;
+    ms << kMeshHeader;
+    fs << kMeshHeader;
+    if (p.mask)
+    {
+        ms << "#extension GL_EXT_multiview : require\n";
+        fs << "#extension GL_EXT_multiview : require\n";
+    }
+    if (p.rate())
+    {
+        ms << "#extension GL_EXT_fragment_shading_rate : require\n";
+        fs << "#extension GL_EXT_fragment_shading_rate : require\n";
+    }
+    if (p.task())
+    {
+        const uint32_t words = taskGrid && p.mode == 5 ? 32u : (taskGrid && p.mode == 7 ? 5u : 1u);
+        const std::string payload =
+            "struct Payload { uint data[" + std::to_string(words) + "]; };\ntaskPayloadSharedEXT Payload payload;\n";
+        std::ostringstream ts;
+        ts << kMeshHeader << "layout(local_size_x=32) in;\n"
+           << payload << "void main(){\n"
+           << " uint g=gl_WorkGroupID.x+gl_NumWorkGroups.x*(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z);\n"
+           << " uint i=gl_LocalInvocationIndex;\n";
+        if (taskGrid && p.mode == 6)
+            ts << " if(i==0u) payload.data[0]=g*32u;\n barrier();\n atomicAdd(payload.data[0],1u);\n";
+        else
+            ts << " if(i<" << words << "u){uint k=(i+g)%" << words << "u; payload.data[k]=g^(k*37u);}\n";
+        ts << " barrier();\n";
+        if (taskGrid && p.mode == 1)
+            ts << " EmitMeshTasksEXT(2u,3u,5u);\n";
+        else if (taskGrid && p.mode == 2)
+            ts << " EmitMeshTasksEXT(1u+g%3u,1u+g%2u,1u+g%5u);\n";
+        else if (taskGrid && p.mode == 3)
+            ts << " EmitMeshTasksEXT(2u,g%2u,3u);\n";
+        else if (taskGrid && p.mode == 4)
+            ts << " EmitMeshTasksEXT(1u,1u,g==104u?0u:2u);\n";
+        else
+            ts << " EmitMeshTasksEXT(1u,1u,1u);\n";
+        ts << "}\n";
+        dst.glslSources.add("task") << glu::TaskSource(ts.str()) << options;
+        ms << payload;
+    }
+    ms << "layout(local_size_x=" << p.localSize << ") in;\n"
+       << "layout(triangles,max_vertices=" << maxVerts << ",max_primitives=" << p.primitives << ") out;\n"
+       << "layout(location=0) perprimitiveEXT flat out uint tag[];\n";
+    if (p.viewport() || cull)
+    {
+        ms << "perprimitiveEXT out gl_MeshPerPrimitiveEXT { ";
+        if (p.viewport())
+            ms << "int gl_ViewportIndex; ";
+        if (p.rate())
+            ms << "int gl_PrimitiveShadingRateEXT; ";
+        if (cull)
+            ms << "bool gl_CullPrimitiveEXT; ";
+        ms << "} gl_MeshPrimitivesEXT[];\n";
+    }
+    if (p.rate() && p.mode == 5)
+        ms << "shared uint ids[32];\n";
+    ms << "void main(){\n uint i=gl_LocalInvocationIndex;\n"
+       << " uint view=" << (p.mask ? "uint(gl_ViewIndex)" : "0u") << ";\n"
+       << " uint g=gl_WorkGroupID.x, child=0u;\n";
+    if (p.task())
+    {
+        if (taskGrid && p.mode == 6)
+            ms << " g=payload.data[0]/32u-1u; if((payload.data[0]%32u)!=0u) g=~0u;\n";
+        else if (taskGrid && (p.mode == 5 || p.mode == 7))
+            ms << " g=payload.data[0]; for(uint j=0u;j<payload.data.length();j++){uint "
+                  "k=(j+g)%uint(payload.data.length()); if((payload.data[k]^(37u*k))!=g) g=~0u;}\n";
+        else
+            ms << " g=payload.data[0];\n";
+        if (taskGrid)
+        {
+            ms << " uvec3 dims=";
+            switch (p.mode)
+            {
+            case 1:
+                ms << "uvec3(2,3,5)";
+                break;
+            case 2:
+                ms << "uvec3(1u+g%3u,1u+g%2u,1u+g%5u)";
+                break;
+            case 3:
+                ms << "uvec3(2,1,3)";
+                break;
+            case 4:
+                ms << "uvec3(1,1,2)";
+                break;
+            default:
+                ms << "uvec3(1)";
+                break;
+            }
+            ms << ";\n if(any(notEqual(gl_NumWorkGroups,dims)) || any(greaterThanEqual(gl_WorkGroupID,dims))) g=~0u;\n"
+               << " child=gl_WorkGroupID.x+dims.x*(gl_WorkGroupID.y+dims.y*gl_WorkGroupID.z);\n";
+        }
+    }
+    ms << " uint n=" << p.primitives << "u, vertices=3u;\n";
+    if (counts)
+    {
+        const char *expressions[] = {"uint[9](0,1,2,31,32,33,63,64,65)[g%9u]",
+                                     "g%2u==0u?128u:0u",
+                                     "uint[4](128,64,1,0)[g%4u]",
+                                     "uint[4](0,1,64,128)[g%4u]",
+                                     "g%2u",
+                                     "1u+g%128u"};
+        ms << " n=" << expressions[p.mode] << ";\n";
+        if (p.mode == 5)
+            ms << " vertices=3u+g%4u;\n";
+        else if (p.mode != 4)
+            ms << " if(n==0u) vertices=0u;\n";
+    }
+    if (p.rate() && p.mode == 5)
+        ms << " ids[i]=(i+13u)%32u; barrier(); i=ids[i];\n";
+    ms << " SetMeshOutputsEXT(vertices,n);\n"
+       << " for(uint v=i;v<vertices;v+=gl_WorkGroupSize.x){\n"
+       << "  vec2 pos=v==0u?vec2(-1,-1):v==1u?vec2(3,-1):vec2(-1,3);\n"
+       << "  gl_MeshVerticesEXT[v].gl_Position=vec4(pos,0,1);\n }\n"
+       << " for(uint j=i;j<n;j+=gl_WorkGroupSize.x){\n"
+       << "  uint k=" << (p.rate() && p.mode == 3 ? "(j+g)%n" : "j") << ";\n"
+       << "  gl_PrimitiveTriangleIndicesEXT[k]=uvec3(0,1,vertices-1u);\n"
+       << "  tag[k]=g*" << p.slots() << "u+k+child;\n";
+    if (cull)
+    {
+        if (p.mask)
+            ms << "  gl_MeshPrimitivesEXT[k].gl_CullPrimitiveEXT=((k+view+g)&1u)!=0u;\n";
+        else
+            ms << "  uint pattern=(g+" << p.mode << "u)%5u;\n"
+               << "  bool "
+                  "visible=pattern==0u?k==0u:pattern==1u?k==n-1u:pattern==2u?((k&31u)==0u||(k&31u)==31u):pattern==3u?"
+                  "false:((k+g)&1u)==0u;\n"
+               << "  gl_MeshPrimitivesEXT[k].gl_CullPrimitiveEXT=!visible;\n";
+    }
+    const std::string viewport = "  gl_MeshPrimitivesEXT[k].gl_ViewportIndex=int((k+view+g)%4u);\n";
+    if (p.viewport() && !(p.rate() && p.mode == 2))
+        ms << viewport;
+    if (p.rate())
+    {
+        ms << "  uint r=" << (p.mode == 1 ? "(k+17u)%n" : "k") << ";\n"
+           << "  gl_MeshPrimitivesEXT[r].gl_PrimitiveShadingRateEXT=((r/4u+g)&1u)==0u?0:5;\n";
+        if (p.mode == 2)
+            ms << viewport;
+    }
+    ms << " }\n}\n";
+    dst.glslSources.add("mesh") << glu::MeshSource(ms.str()) << options;
+    const uint32_t entries = p.groups() * p.slots();
+    fs << "layout(location=0) perprimitiveEXT flat in uint tag;\n"
+       << "layout(set=0,binding=0,std430) buffer Results { uint stray; uint hits[]; } result;\n"
+       << "layout(location=0) out vec4 color;\nvoid main(){\n"
+       << " uint view=" << (p.mask ? "uint(gl_ViewIndex)" : "0u") << ";\n"
+       << " uint g=tag/" << p.slots() << "u, k=tag%" << p.slots() << "u;\n"
+       << " bool bad=tag>=" << entries << "u;\n";
+    if (p.viewport())
+        fs << " uint q=uint(gl_FragCoord.x>=4.0)+2u*uint(gl_FragCoord.y>=4.0);\n bad=bad || q!=(k+view+g)%4u;\n";
+    if (p.rate())
+        fs << " bad=bad || gl_ShadingRateEXT!=(((k/4u+g)&1u)==0u?0:5);\n";
+    fs << " if(bad) atomicAdd(result.stray,1u);\n"
+       << " else atomicAdd(result.hits[view*" << entries << "u+tag],1u);\n color=vec4(1);\n}\n";
+    dst.glslSources.add("frag") << glu::FragmentSource(fs.str()) << options;
+}
+
+uint32_t expectedHits(EdgeCase p, uint32_t view, uint32_t group, uint32_t index)
+{
+    switch (p.kind)
+    {
+    case EdgeKind::VISIBILITY:
+        switch ((group + p.mode) % 5u)
+        {
+        case 0:
+            return index == 0;
+        case 1:
+            return index + 1 == p.primitives;
+        case 2:
+            return index % 32u == 0 || index % 32u == 31;
+        case 3:
+            return 0;
+        default:
+            return (index + group) % 2u == 0;
+        }
+    case EdgeKind::COUNTS:
+        return index < countForGroup(p.mode, group);
+    case EdgeKind::VIEWS:
+        return (p.mask & (1u << view)) && (p.mode < 3 || (index + group + view) % 2u == 0) ? 16u : 0u;
+    case EdgeKind::RATE:
+        return 1u;
+    case EdgeKind::TASK:
+        switch (p.mode)
+        {
+        case 1:
+            return index < 30;
+        case 2:
+            return index < (1 + group % 3) * (1 + group % 2) * (1 + group % 5);
+        case 3:
+            return index < 6 && group % 2;
+        case 4:
+            return index < 2 && group != 104;
+        default:
+            return index == 0;
+        }
+    }
+    DE_FATAL("Unknown mesh case");
+    return 0u;
+}
+
+tcu::TestStatus runEdge(Context &context, EdgeCase p)
+{
+    const auto ctx          = context.getContextCommonData();
+    const auto &binaries    = context.getBinaryCollection();
+    const uint32_t layers   = p.mask ? 4u : 1u;
+    const uint32_t side     = p.viewport() ? 8u : 1u;
+    const VkDeviceSize size = (1u + layers * p.groups() * p.slots()) * sizeof(uint32_t);
+    const auto buffer       = makeHostBuffer(ctx, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    zeroBuffer(ctx, *buffer, size);
+    TargetDesc desc{side, side};
+    desc.layers   = layers;
+    desc.viewMask = p.mask;
+    Target target(context, desc);
+    StorageBinding binding(ctx, VK_SHADER_STAGE_FRAGMENT_BIT, buffer->get());
+    const auto layout = makePipelineLayout(ctx.vkd, ctx.device, *binding.layout);
+    const auto mesh   = createShaderModule(ctx.vkd, ctx.device, binaries.get("mesh"));
+    const auto frag   = createShaderModule(ctx.vkd, ctx.device, binaries.get("frag"));
+    Move<VkShaderModule> task;
+    StageList stages;
+    if (p.task())
+    {
+        task = createShaderModule(ctx.vkd, ctx.device, binaries.get("task"));
+        stages.emplace_back(VK_SHADER_STAGE_TASK_BIT_EXT, *task);
+    }
+    stages.emplace_back(VK_SHADER_STAGE_MESH_BIT_EXT, *mesh);
+    stages.emplace_back(VK_SHADER_STAGE_FRAGMENT_BIT, *frag);
+    std::vector<VkViewport> viewports;
+    std::vector<VkRect2D> scissors;
+    const uint32_t extent = p.viewport() ? 4u : 1u;
+    for (uint32_t q = 0; q < (p.viewport() ? 4u : 1u); ++q)
+    {
+        const int x = int(q % 2) * 4, y = int(q / 2) * 4;
+        viewports.push_back(makeViewport(float(x), float(y), float(extent), float(extent), 0.0f, 1.0f));
+        scissors.push_back(makeRect2D(x, y, extent, extent));
+    }
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rate = initVulkanStructure();
+    rate.fragmentSize                                    = {1u, 1u};
+    rate.combinerOps[0]                                  = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+    rate.combinerOps[1]                                  = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    const auto pipeline =
+        makePipeline(ctx.vkd, ctx.device, *layout, stages, target, viewports, scissors, nullptr, nullptr, nullptr,
+                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, p.rate() ? &rate : nullptr);
+    CommandPoolWithBuffer cmd(ctx.vkd, ctx.device, ctx.qfIndex);
+    const auto cb = *cmd.cmdBuffer;
+    beginCommandBuffer(ctx.vkd, cb);
+    target.begin(cb, tcu::Vec4(0.0f));
+    ctx.vkd.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
+    ctx.vkd.cmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, *layout, 0u, 1u, &binding.set.get(), 0u,
+                                  nullptr);
+    if (p.kind == EdgeKind::TASK)
+        ctx.vkd.cmdDrawMeshTasksEXT(cb, 3, 5, 7);
+    else
+        ctx.vkd.cmdDrawMeshTasksEXT(cb, p.groups(), 1, 1);
+    target.end(cb);
+    hostBarrier(ctx.vkd, cb);
+    endCommandBuffer(ctx.vkd, cb);
+    submitCommandsAndWait(ctx.vkd, ctx.device, ctx.queue, cb);
+    invalidateAlloc(ctx.vkd, ctx.device, buffer->getAllocation());
+    const auto values = static_cast<const uint32_t *>(buffer->getAllocation().getHostPtr());
+    auto &log         = context.getTestContext().getLog();
+    uint32_t errors   = 0;
+    for (uint32_t v = 0; v < layers; ++v)
+        for (uint32_t g = 0; g < p.groups(); ++g)
+            for (uint32_t k = 0; k < p.slots(); ++k)
+            {
+                const uint32_t got      = values[1 + (v * p.groups() + g) * p.slots() + k];
+                const uint32_t expected = expectedHits(p, v, g, k);
+                if ((p.rate() ? uint32_t(got != 0) : got) != expected && errors++ < 8)
+                    log << tcu::TestLog::Message << "View " << v << ", group " << g << ", slot " << k << ": expected "
+                        << expected << ", got " << got << tcu::TestLog::EndMessage;
+            }
+    if (values[0])
+        log << tcu::TestLog::Message << values[0] << " fragments with invalid tag, viewport or shading rate"
+            << tcu::TestLog::EndMessage;
+    return (errors || values[0]) ? tcu::TestStatus::fail("Unexpected mesh output") : tcu::TestStatus::pass("Pass");
+}
+
+// Draw into three disjoint strips without changing the sample count or
+// line mode. The reference uses conventional input assembly throughout.
+enum class SwitchKind
+{
+    LINE_TRIANGLE,
+    TRIANGLE_LINE,
+    POINT_TRIANGLE,
+    POINT_LINE,
+    TASK,
+    CULL
+};
+struct SwitchCase
+{
+    const char *name;
+    SwitchKind kind;
+    const char *sequence;
+};
+const SwitchCase switches[] = {
+    {"mesh_line_triangle_msaa", SwitchKind::LINE_TRIANGLE, "ltt"},
+    {"mesh_triangle_line_triangle_msaa", SwitchKind::TRIANGLE_LINE, "tlt"},
+    {"mesh_point_triangle_point", SwitchKind::POINT_TRIANGLE, "ptp"},
+    {"mesh_point_line_triangle", SwitchKind::POINT_LINE, "plt"},
+    {"mesh_task_mesh", SwitchKind::TASK, "ttt"},
+    {"mesh_cull_enable_disable", SwitchKind::CULL, "ttt"},
+};
+
+void checkSwitch(Context &context, SwitchCase p)
+{
+    checkTaskMeshShaderSupportEXT(context, p.kind == SwitchKind::TASK, true);
+    requireDynamicRendering(context);
+    if (std::strchr(p.sequence, 'l'))
+        checkLines(context);
+}
+
+void initSwitch(SourceCollections &dst, SwitchCase p)
+{
+    const auto options = getMinMeshEXTBuildOptions(dst.usedVulkanVersion);
+    dst.glslSources.add("frag") << glu::FragmentSource(
+        "#version 460\nlayout(location=0) out vec4 color;\nvoid main(){color=vec4(1);}\n");
+    if (p.kind == SwitchKind::TASK)
+        dst.glslSources.add("task") << glu::TaskSource(
+                                           std::string(kMeshHeader) +
+                                           "layout(local_size_x=1) in;\nvoid main(){EmitMeshTasksEXT(1u,1u,1u);}\n")
+                                    << options;
+    for (uint32_t d = 0; d < 3; ++d)
+    {
+        const auto id              = std::to_string(d);
+        const char shape           = p.sequence[d];
+        const bool cull            = p.kind == SwitchKind::CULL && d != 1;
+        const uint32_t verts       = shape == 'p' ? 1u : shape == 'l' ? 2u : 3u;
+        const std::string topology = shape == 'p' ? "points" : shape == 'l' ? "lines" : "triangles";
+        const std::string position =
+            "vec4 position(uint i){vec2 xy=i==0u?vec2(2.5,2.5):i==1u?vec2(28.25,8.75):vec2(6.75,29.25);"
+            "return vec4((xy+vec2(" +
+            id + ".0*32.0,0))/vec2(48,16)-1.0,0,1);}\n";
+        dst.glslSources.add("vert" + id) << glu::VertexSource(
+            "#version 460\n" + position +
+            "void main(){ gl_Position=position(uint(gl_VertexIndex)); gl_PointSize=1.0; }\n");
+        std::ostringstream ms;
+        ms << kMeshHeader << position << "layout(local_size_x=1) in;\nlayout(" << topology
+           << ",max_vertices=" << (cull ? 6u : verts) << ",max_primitives=" << (cull ? 2 : 1) << ") out;\n"
+           << "void main(){\n SetMeshOutputsEXT(" << (cull ? 6u : verts) << "u," << (cull ? 2 : 1) << "u);\n"
+           << " for(uint i=0u;i<" << verts << "u;++i) gl_MeshVerticesEXT[i].gl_Position=position(i);\n";
+        if (shape == 'p')
+            ms << " gl_MeshVerticesEXT[0].gl_PointSize=1.0; gl_PrimitivePointIndicesEXT[0]=0u;\n";
+        else if (shape == 'l')
+            ms << " gl_PrimitiveLineIndicesEXT[0]=uvec2(0,1);\n";
+        else
+            ms << " gl_PrimitiveTriangleIndicesEXT[0]=uvec3(0,1,2);\n";
+        if (cull)
+            ms << " for(uint i=0u;i<3u;++i){vec4 pos=position(i); pos.y=-pos.y; "
+                  "gl_MeshVerticesEXT[i+3u].gl_Position=pos;}\n gl_PrimitiveTriangleIndicesEXT[0]=uvec3(3,4,5); "
+                  "gl_PrimitiveTriangleIndicesEXT[1]=uvec3(0,1,2);\n "
+                  "gl_MeshPrimitivesEXT[0].gl_CullPrimitiveEXT=true;\n "
+                  "gl_MeshPrimitivesEXT[1].gl_CullPrimitiveEXT=false;\n";
+        ms << "}\n";
+        dst.glslSources.add("mesh" + id) << glu::MeshSource(ms.str()) << options;
+    }
+}
+
+tcu::TestStatus runSwitch(Context &context, SwitchCase p)
+{
+    const auto ctx       = context.getContextCommonData();
+    const auto &binaries = context.getBinaryCollection();
+    TargetDesc desc{96u, 32u};
+    const bool lines = std::strchr(p.sequence, 'l') != nullptr;
+    if (lines)
+        desc.samples = VK_SAMPLE_COUNT_4_BIT;
+    Target reference(context, desc), result(context, desc);
+    const auto layout                               = makePipelineLayout(ctx.vkd, ctx.device);
+    const auto frag                                 = createShaderModule(ctx.vkd, ctx.device, binaries.get("frag"));
+    VkPipelineRasterizationLineStateCreateInfo line = initVulkanStructure();
+    line.lineRasterizationMode                      = VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
+    VkPipelineRasterizationStateCreateInfo raster   = initVulkanStructure();
+    if (lines)
+        raster.pNext = &line;
+    raster.polygonMode                           = VK_POLYGON_MODE_FILL;
+    raster.lineWidth                             = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples = initVulkanStructure();
+    samples.rasterizationSamples                 = desc.samples;
+    const std::vector<VkViewport> viewports(1u, makeViewport(desc.width, desc.height));
+    const std::vector<VkRect2D> scissors(1u, makeRect2D(desc.width, desc.height));
+    Move<VkPipeline> pipelines[2][3];
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t d = 0; d < 3; ++d)
+        {
+            const char shape = p.sequence[d];
+            auto topology    = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            if (!pass && shape == 'l')
+                topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+            if (!pass && shape == 'p')
+                topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+            const auto shader = createShaderModule(
+                ctx.vkd, ctx.device, binaries.get((std::string(pass ? "mesh" : "vert") + std::to_string(d)).c_str()));
+            StageList stages;
+            Move<VkShaderModule> task;
+            if (pass && p.kind == SwitchKind::TASK && d == 1)
+            {
+                task = createShaderModule(ctx.vkd, ctx.device, binaries.get("task"));
+                stages.emplace_back(VK_SHADER_STAGE_TASK_BIT_EXT, *task);
+            }
+            stages.emplace_back(pass ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, *shader);
+            stages.emplace_back(VK_SHADER_STAGE_FRAGMENT_BIT, *frag);
+            pipelines[pass][d] = makePipeline(ctx.vkd, ctx.device, *layout, stages, reference, viewports, scissors,
+                                              &raster, &samples, nullptr, topology);
+        }
+    CommandPoolWithBuffer cmd(ctx.vkd, ctx.device, ctx.qfIndex);
+    const auto cb = *cmd.cmdBuffer;
+    beginCommandBuffer(ctx.vkd, cb);
+    for (uint32_t pass = 0; pass < 2; ++pass)
+    {
+        auto &target = pass ? result : reference;
+        target.begin(cb, tcu::Vec4(0.0f));
+        for (uint32_t d = 0; d < 3; ++d)
+        {
+            ctx.vkd.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, *pipelines[pass][d]);
+            if (pass)
+                ctx.vkd.cmdDrawMeshTasksEXT(cb, 1u, 1u, 1u);
+            else
+                ctx.vkd.cmdDraw(cb, p.sequence[d] == 'p' ? 1u : p.sequence[d] == 'l' ? 2u : 3u, 1u, 0u, 0u);
+        }
+        target.end(cb);
+    }
+    endCommandBuffer(ctx.vkd, cb);
+    submitCommandsAndWait(ctx.vkd, ctx.device, ctx.queue, cb);
+    if (!tcu::floatThresholdCompare(context.getTestContext().getLog(), "Transitions", "Mesh and conventional draws",
+                                    reference.result(), result.result(), tcu::Vec4(1.5f / 255.0f),
+                                    tcu::COMPARE_LOG_ON_ERROR))
+        return tcu::TestStatus::fail("Unexpected coverage after a mesh pipeline change");
+    return tcu::TestStatus::pass("Pass");
+}
+
 } // namespace
 
 tcu::TestCaseGroup *createMeshShaderRegressionTestsEXT(tcu::TestContext &testCtx)
@@ -1407,6 +1983,11 @@ tcu::TestCaseGroup *createMeshShaderRegressionTestsEXT(tcu::TestContext &testCtx
                                 LibraryMode::FAST_LINKED);
     addFunctionCaseWithPrograms(group.get(), "optimized_lib_primid_per_primitive", checkLibrary, initLibrary,
                                 runLibrary, LibraryMode::LINK_TIME_OPTIMIZED);
+
+    for (const auto &p : edgeCases)
+        addFunctionCaseWithPrograms(group.get(), p.name, checkEdge, initEdge, runEdge, p);
+    for (const auto &p : switches)
+        addFunctionCaseWithPrograms(group.get(), p.name, checkSwitch, initSwitch, runSwitch, p);
 
     return group.release();
 }
